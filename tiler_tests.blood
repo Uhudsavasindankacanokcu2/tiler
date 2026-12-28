@@ -1,0 +1,126 @@
+namespace tiler
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_cache_probe(mut c: tiler.cache.SetAssocCache) -> u64 {
+    let hits: u64 = 0
+    for i in 0..32 {
+        if c.access(0x1000 + (i % 4) * 64) {
+            hits += 1
+        }
+    }
+    hits
+}
+
+test "set associative cache lru hit and miss" {
+    let c: tiler.cache.SetAssocCache = tiler.cache.SetAssocCache.new(4, 2)
+    assert !c.access(0x0)
+    assert c.access(0x0)
+    assert c.access(0x10)
+    assert c.hits == 2
+    assert c.misses == 1
+}
+
+test "cache access zero alloc budget" {
+    let c: tiler.cache.SetAssocCache = tiler.cache.SetAssocCache.new(16, 4)
+    let h: u64 = zero_alloc_cache_probe(mut c)
+    assert h == 28
+}
+
+test "all 6 kernels verify numerically and cut dram traffic" {
+    let list: Vec<tiler.kernels.KernelSpec> = tiler.kernels.all()
+    assert list.len() == 6
+    for k in move list {
+        let o: tiler.autotune.TuneOutcome = tiler.autotune.tune(k, k.default_n, 42)
+        assert o.verified
+        assert o.max_rel_err < 0.000001
+        assert o.tiled_dram_bytes <= o.naive_dram_bytes
+    }
+}
+
+test "flash attention eliminates quadratic dram materialization" {
+    let .Some(spec) = tiler.kernels.find("flash-attn") else {
+        assert false
+        return
+    }
+    let o: tiler.autotune.TuneOutcome = tiler.autotune.tune(spec, 48, 42)
+    assert o.verified
+    assert o.dram_reduction > 1.5
+}
+
+test "multi target codegen and json" {
+    let .Some(spec) = tiler.kernels.find("tiled-gemm") else {
+        assert false
+        return
+    }
+    let o: tiler.autotune.TuneOutcome = tiler.autotune.tune(spec, 32, 42)
+    assert tiler.emit.emit_blood(o).contains("TILE_SIZE")
+    assert tiler.emit.emit_rust(o).contains("TILE_SIZE")
+    assert tiler.emit.emit_c(o).contains("#define TILER_TILE_SIZE")
+    assert tiler.emit.emit_wgsl(o).contains("@workgroup_size")
+    assert tiler.emit.emit_json(o).contains("tiled-gemm")
+}
+
+test "svg roofline scorecard with memfs" {
+    provide { std.sys.MemFs } {
+        let .Some(spec) = tiler.kernels.find("flash-attn") else {
+            assert false
+            return
+        }
+        let o: tiler.autotune.TuneOutcome = tiler.autotune.tune(spec, 32, 42)
+        let svg: str = tiler.emit.emit_svg(o)
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.write_text("/tmp/tiler-memfs.svg", svg)?
+        let read_back: str = std.sys.Fs.read_text("/tmp/tiler-memfs.svg")?
+        assert read_back.contains("<svg")
+        assert read_back.contains("VERIFIED EQUIVALENT")
+    }
+}
+
+test "seeded property equivalence across kernels" (seed: u64, mut t: std.Tape) {
+    let ids: Vec<str> = [
+        "flash-attn",
+        "tiled-gemm",
+        "fused-mlp",
+        "tiled-transpose",
+        "fused-layernorm",
+        "stencil-2d",
+    ]
+    let idx: u64 = t.pick(ids.len())
+    let .Some(spec) = tiler.kernels.find(ids[idx]) else {
+        assert false
+        return
+    }
+    let o: tiler.autotune.TuneOutcome = tiler.autotune.tune(spec, 24, seed + 1)
+    assert o.verified
+}
+
+pub fn bench_flash_attn_tiled(mut b: std.perf.Bencher) -> u64 {
+    let mode: tiler.kernels.RunMode = tiler.kernels.RunMode { tiled: true, trace_cache: false }
+    let acc: u64 = 0u64
+    while b.step() {
+        let r: tiler.kernels.KernelRun = tiler.kernels.run_flash_attn(32, 8, mode, 42)
+        acc = acc ^ std.f64.to_bits(r.output[0])
+    }
+    acc
+}
+
+pub fn bench_tiled_gemm(mut b: std.perf.Bencher) -> u64 {
+    let mode: tiler.kernels.RunMode = tiler.kernels.RunMode { tiled: true, trace_cache: false }
+    let acc: u64 = 0u64
+    while b.step() {
+        let r: tiler.kernels.KernelRun = tiler.kernels.run_tiled_gemm(32, 16, mode, 42)
+        acc = acc ^ std.f64.to_bits(r.output[0])
+    }
+    acc
+}
+
+pub fn bench_cache_sim_lookup(mut b: std.perf.Bencher) -> u64 {
+    let c: tiler.cache.SetAssocCache = tiler.cache.SetAssocCache.new(64, 8)
+    let acc: u64 = 0u64
+    while b.step() {
+        if c.access(0x4000) {
+            acc = acc + 1
+        }
+    }
+    acc
+}

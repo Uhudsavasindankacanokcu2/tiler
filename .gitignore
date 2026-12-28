@@ -1,0 +1,5 @@
+/tiler
+*.o
+*.profraw
+*.profdata
+.DS_Store

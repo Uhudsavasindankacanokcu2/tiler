@@ -1,0 +1,166 @@
+namespace tiler
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+priv fn fmt_2dec(v: f64) -> str {
+    let scaled: u64 = std.f64.round(v * 100.0).to_u64()
+    let whole: u64 = scaled / 100
+    let frac: u64 = scaled % 100
+    if frac < 10 { "$whole.0$frac" } else { "$whole.$frac" }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg: str = """
+tiler v1.0.0 - Flash-Style Loop Tiler, Fusion & Cache/Roofline Engine (Blood)
+
+Usage:
+  tiler demo
+  tiler kernels
+  tiler tune <kernel> [--n SIZE] [--emit blood|rust|c|wgsl|json] [--svg PATH]
+  tiler version
+
+Examples:
+  tiler demo
+  tiler tune flash-attn --n 64 --svg assets/roofline-scorecard.svg
+  tiler tune tiled-gemm --n 64 --emit wgsl
+"""
+    write_stdout(msg)?
+}
+
+priv fn run_demo() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let list: Vec<tiler.kernels.KernelSpec> = tiler.kernels.all()
+    write_stdout("tiler v1.0.0 | Flash Tiling, Operator Fusion & L1/L2/DRAM Cache Engine (pure Blood)\n")?
+    write_stdout("================================================================================\n")?
+    let total_naive_dram: u64 = 0
+    let total_tiled_dram: u64 = 0
+    let all_ok: bool = true
+
+    for k in move list {
+        let o: tiler.autotune.TuneOutcome = tiler.autotune.tune(k, k.default_n, 42)
+        let dr: str = fmt_2dec(o.dram_reduction)
+        let sp: str = fmt_2dec(o.cpu_speedup)
+        let nl1: str = fmt_2dec(o.naive_l1_hit_pct)
+        let tl1: str = fmt_2dec(o.tiled_l1_hit_pct)
+        let nai: str = fmt_2dec(o.naive_ai)
+        let tai: str = fmt_2dec(o.tiled_ai)
+        let vtag: str = if o.verified { "PASS" } else { "FAIL" }
+        if !o.verified {
+            all_ok = false
+        }
+        total_naive_dram += o.naive_dram_bytes
+        total_tiled_dram += o.tiled_dram_bytes
+        write_stdout("[${o.id}] (${o.domain}, N=${o.n}, tile=${o.best_tile}) ${o.title}\n")?
+        write_stdout("  DRAM   : ${o.naive_dram_bytes / 1024} KiB -> ${o.tiled_dram_bytes / 1024} KiB (${dr}x reduction) | L1 hit: ${nl1}% -> ${tl1}%\n")?
+        write_stdout("  roof   : AI $nai -> $tai FLOP/B | live CPU=${sp}x | verify=$vtag (err=${o.max_rel_err})\n\n")?
+    }
+
+    let tot_dr: str = fmt_2dec(total_naive_dram.to_f64() / total_tiled_dram.to_f64())
+    write_stdout("================================================================================\n")?
+    write_stdout("Total DRAM traffic: ${total_naive_dram / 1024} KiB -> ${total_tiled_dram / 1024} KiB (${tot_dr}x) | All 6 verified: $all_ok\n")?
+    if all_ok { 0 } else { 1 }
+}
+
+priv fn run_kernels() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let list: Vec<tiler.kernels.KernelSpec> = tiler.kernels.all()
+    for k in move list {
+        write_stdout("${k.id}\t[${k.domain}, N=${k.default_n}]\t${k.title}\n")?
+    }
+    0
+}
+
+priv fn run_tune(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if args.len() < 2 {
+        write_stdout("error: missing kernel name\n")?
+        return 2
+    }
+    let id: str = args[1].clone()
+    let .Some(spec) = tiler.kernels.find(id) else {
+        write_stdout("error: unknown kernel '$id' (run 'tiler kernels' to list)\n")?
+        return 2
+    }
+    let n: u64 = spec.default_n
+    let emit_fmt: str = "summary"
+    let svg_path: str = ""
+
+    let i: u64 = 2
+    while i < args.len() {
+        let flag: str = args[i].clone()
+        if flag == "--n" && i + 1 < args.len() {
+            let pn: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if pn is .Some(v) {
+                if v >= 8 { n = v }
+            }
+            i += 2
+        } else if flag == "--emit" && i + 1 < args.len() {
+            emit_fmt = args[i + 1].clone()
+            i += 2
+        } else if flag == "--svg" && i + 1 < args.len() {
+            svg_path = args[i + 1].clone()
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    let o: tiler.autotune.TuneOutcome = tiler.autotune.tune(spec, n, 42)
+    if !svg_path.is_empty() {
+        let svg: str = tiler.emit.emit_svg(o)
+        std.sys.write_text(svg_path, svg)?
+    }
+
+    if emit_fmt == "blood" {
+        write_stdout(tiler.emit.emit_blood(o))?
+    } else if emit_fmt == "rust" {
+        write_stdout(tiler.emit.emit_rust(o))?
+    } else if emit_fmt == "c" {
+        write_stdout(tiler.emit.emit_c(o))?
+    } else if emit_fmt == "wgsl" {
+        write_stdout(tiler.emit.emit_wgsl(o))?
+    } else if emit_fmt == "json" {
+        write_stdout("${tiler.emit.emit_json(o)}\n")?
+    } else {
+        let dr: str = fmt_2dec(o.dram_reduction)
+        let sp: str = fmt_2dec(o.cpu_speedup)
+        write_stdout("kernel  : ${o.id} (N=${o.n}, best_tile=${o.best_tile})\n")?
+        write_stdout("DRAM    : ${o.naive_dram_bytes / 1024} KiB -> ${o.tiled_dram_bytes / 1024} KiB (${dr}x)\n")?
+        write_stdout("L1 hit  : ${fmt_2dec(o.naive_l1_hit_pct)}% -> ${fmt_2dec(o.tiled_l1_hit_pct)}%\n")?
+        write_stdout("AI      : ${fmt_2dec(o.naive_ai)} -> ${fmt_2dec(o.tiled_ai)} FLOP/B\n")?
+        write_stdout("speedup : ${sp}x (${o.naive_ns}ns -> ${o.tiled_ns}ns)\n")?
+        write_stdout("verify  : ${o.verified} (max_rel_err=${o.max_rel_err})\n")?
+        if !svg_path.is_empty() {
+            write_stdout("svg     : wrote $svg_path\n")?
+        }
+    }
+    if o.verified { 0 } else { 1 }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        if args.is_empty() {
+            print_usage()?
+            return 0
+        }
+        let cmd: str = args[0].clone()
+        if cmd == "demo" {
+            run_demo()?
+        } else if cmd == "kernels" {
+            run_kernels()?
+        } else if cmd == "tune" {
+            run_tune(args)?
+        } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
+            write_stdout("tiler 1.0.0\n")?
+            0
+        } else if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            print_usage()?
+            0
+        } else {
+            write_stdout("error: unknown command '$cmd'\n")?
+            print_usage()?
+            2
+        }
+    }
+}

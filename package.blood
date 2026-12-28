@@ -1,0 +1,5 @@
+Package {
+    name: "tiler"
+    version: "1.0.0"
+    entry: "tiler.main"
+}

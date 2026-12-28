@@ -1,0 +1,118 @@
+namespace tiler.emit
+
+priv fn fmt_2dec(v: f64) -> str {
+    let scaled: u64 = std.f64.round(v * 100.0).to_u64()
+    let whole: u64 = scaled / 100
+    let frac: u64 = scaled % 100
+    if frac < 10 { "$whole.0$frac" } else { "$whole.$frac" }
+}
+
+priv fn escape_xml(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+pub fn emit_blood(o: tiler.autotune.TuneOutcome) -> str {
+    let out: str = "// Auto-tuned tile schedule for ${o.id} (N=${o.n}, tile=${o.best_tile})\n"
+    out.push("// DRAM reduction: ${fmt_2dec(o.dram_reduction)}x | L1 hit: ${fmt_2dec(o.naive_l1_hit_pct)}% -> ${fmt_2dec(o.tiled_l1_hit_pct)}%\n")
+    out.push("pub const TILE_SIZE: u64 = ${o.best_tile}\n")
+    out
+}
+
+pub fn emit_rust(o: tiler.autotune.TuneOutcome) -> str {
+    let out: str = "// Auto-tuned tile schedule for ${o.id} (N=${o.n})\n"
+    out.push("pub const TILE_SIZE: usize = ${o.best_tile};\n")
+    out.push("// DRAM: ${o.naive_dram_bytes}B -> ${o.tiled_dram_bytes}B (${fmt_2dec(o.dram_reduction)}x)\n")
+    out
+}
+
+pub fn emit_c(o: tiler.autotune.TuneOutcome) -> str {
+    let out: str = "/* Auto-tuned tile schedule for ${o.id} (N=${o.n}) */\n"
+    out.push("#define TILER_TILE_SIZE ${o.best_tile}\n")
+    out.push("/* DRAM: ${o.naive_dram_bytes}B -> ${o.tiled_dram_bytes}B (${fmt_2dec(o.dram_reduction)}x) */\n")
+    out
+}
+
+pub fn emit_wgsl(o: tiler.autotune.TuneOutcome) -> str {
+    let out: str = "// WGSL workgroup tile dimensions for ${o.id} (N=${o.n})\n"
+    out.push("const TILE_SIZE: u32 = ${o.best_tile}u;\n")
+    out.push("// @workgroup_size(${o.best_tile}, ${o.best_tile}, 1)\n")
+    out
+}
+
+@derive(std.Json)
+pub struct JsonReport {
+    pub id: str
+    pub title: str
+    pub n: u64
+    pub best_tile: u64
+    pub naive_dram_bytes: u64
+    pub tiled_dram_bytes: u64
+    pub dram_reduction: f64
+    pub naive_l1_hit_pct: f64
+    pub tiled_l1_hit_pct: f64
+    pub naive_ai: f64
+    pub tiled_ai: f64
+    pub max_rel_err: f64
+    pub verified: bool
+    pub cpu_speedup: f64
+}
+
+pub fn emit_json(o: tiler.autotune.TuneOutcome) -> str {
+    let jr: JsonReport = JsonReport {
+        id: o.id.clone(),
+        title: o.title.clone(),
+        n: o.n,
+        best_tile: o.best_tile,
+        naive_dram_bytes: o.naive_dram_bytes,
+        tiled_dram_bytes: o.tiled_dram_bytes,
+        dram_reduction: o.dram_reduction,
+        naive_l1_hit_pct: o.naive_l1_hit_pct,
+        tiled_l1_hit_pct: o.tiled_l1_hit_pct,
+        naive_ai: o.naive_ai,
+        tiled_ai: o.tiled_ai,
+        max_rel_err: o.max_rel_err,
+        verified: o.verified,
+        cpu_speedup: o.cpu_speedup,
+    }
+    std.json.encode(jr)
+}
+
+pub fn emit_svg(o: tiler.autotune.TuneOutcome) -> str {
+    let t_esc: str = escape_xml(o.title)
+    let badge_text: str = if o.verified { "VERIFIED EQUIVALENT" } else { "MISMATCH" }
+    let badge_fill: str = if o.verified { "#10b981" } else { "#f85149" }
+    let dr: str = fmt_2dec(o.dram_reduction)
+    let sp: str = fmt_2dec(o.cpu_speedup)
+    let nl1: str = fmt_2dec(o.naive_l1_hit_pct)
+    let tl1: str = fmt_2dec(o.tiled_l1_hit_pct)
+    let nai: str = fmt_2dec(o.naive_ai)
+    let tai: str = fmt_2dec(o.tiled_ai)
+    let tiled_bar_w: u64 = if o.naive_dram_bytes > 0 {
+        let w: u64 = (o.tiled_dram_bytes * 620) / o.naive_dram_bytes
+        if w < 14 { 14 } else if w > 620 { 620 } else { w }
+    } else {
+        14
+    }
+
+    let out: str = ""
+    out.push("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 920 340\" width=\"920\" height=\"340\">\n")
+    out.push("  <rect width=\"920\" height=\"340\" rx=\"14\" fill=\"#0d1117\"/>\n")
+    out.push("  <rect x=\"1\" y=\"1\" width=\"918\" height=\"338\" rx=\"13\" fill=\"none\" stroke=\"#30363d\" stroke-width=\"1.5\"/>\n")
+    out.push("  <text x=\"32\" y=\"42\" fill=\"#f0f6fc\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"19\" font-weight=\"700\">tiler :: $t_esc (N=${o.n}, tile=${o.best_tile})</text>\n")
+    out.push("  <rect x=\"680\" y=\"20\" width=\"208\" height=\"30\" rx=\"6\" fill=\"$badge_fill\" fill-opacity=\"0.18\" stroke=\"$badge_fill\" stroke-width=\"1.2\"/>\n")
+    out.push("  <text x=\"784\" y=\"40\" text-anchor=\"middle\" fill=\"$badge_fill\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"12\" font-weight=\"700\">$badge_text</text>\n")
+    out.push("  <rect x=\"32\" y=\"68\" width=\"856\" height=\"124\" rx=\"10\" fill=\"#161b22\" stroke=\"#30363d\"/>\n")
+    out.push("  <text x=\"52\" y=\"96\" fill=\"#f85149\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"12\" font-weight=\"700\">NAIVE DRAM TRAFFIC (${o.naive_dram_bytes / 1024} KiB, L1 hit ${nl1}%)</text>\n")
+    out.push("  <rect x=\"52\" y=\"108\" width=\"620\" height=\"16\" rx=\"5\" fill=\"#f85149\" fill-opacity=\"0.85\"/>\n")
+    out.push("  <text x=\"52\" y=\"152\" fill=\"#3fb950\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"12\" font-weight=\"700\">FUSED + TILED DRAM TRAFFIC (${o.tiled_dram_bytes / 1024} KiB, L1 hit ${tl1}%)</text>\n")
+    out.push("  <rect x=\"52\" y=\"164\" width=\"$tiled_bar_w\" height=\"16\" rx=\"5\" fill=\"#3fb950\" fill-opacity=\"0.9\"/>\n")
+    out.push("  <rect x=\"32\" y=\"214\" width=\"856\" height=\"94\" rx=\"10\" fill=\"#161b22\" stroke=\"#30363d\"/>\n")
+    out.push("  <text x=\"56\" y=\"246\" fill=\"#8b949e\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"12\">DRAM REDUCTION</text>\n")
+    out.push("  <text x=\"56\" y=\"282\" fill=\"#3fb950\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"24\" font-weight=\"700\">${dr}x</text>\n")
+    out.push("  <text x=\"280\" y=\"246\" fill=\"#8b949e\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"12\">ROOFLINE AI (FLOP/B)</text>\n")
+    out.push("  <text x=\"280\" y=\"282\" fill=\"#58a6ff\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"22\" font-weight=\"700\">$nai -&gt; $tai</text>\n")
+    out.push("  <text x=\"580\" y=\"246\" fill=\"#8b949e\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"12\">LIVE CPU SPEEDUP</text>\n")
+    out.push("  <text x=\"580\" y=\"282\" fill=\"#f0883e\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"24\" font-weight=\"700\">${sp}x</text>\n")
+    out.push("</svg>\n")
+    out
+}

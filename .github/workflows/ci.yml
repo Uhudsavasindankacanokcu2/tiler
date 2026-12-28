@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+
+      - name: Install Clang and verified Blood v0.0.26
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+          ver="0.0.26"
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp="$(mktemp -d)"
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (
+            cd "${tmp}"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            sha256sum -c archive.sha256
+          )
+          mkdir -p "${HOME}/.local/blood"
+          tar -xzf "${tmp}/${archive}" -C "${HOME}/.local/blood"
+          rm -rf "${tmp}"
+          "${HOME}/.local/blood/blood" --version
+
+      - name: Check, lint, test, and build tiler
+        run: |
+          set -eu
+          export PATH="${HOME}/.local/blood:${PATH}"
+          blood check
+          blood lint
+          blood test
+          blood test --seeds 16
+          blood build tiler.main -o tiler
+          ./tiler demo
+          ./tiler tune flash-attn --n 48 --emit json

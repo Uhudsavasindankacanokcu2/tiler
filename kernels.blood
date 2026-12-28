@@ -1,0 +1,578 @@
+namespace tiler.kernels
+
+@derive(Copy, Eq)
+pub struct RunMode {
+    pub tiled: bool
+    pub trace_cache: bool
+}
+
+pub struct KernelSpec {
+    pub id: str
+    pub title: str
+    pub domain: str
+    pub default_n: u64
+    pub note: str
+}
+
+pub struct KernelRun {
+    pub output: Vec<f64>
+    pub cache: tiler.cache.CacheStats
+    pub flops: u64
+}
+
+pub fn all() -> Vec<KernelSpec> {
+    [
+        KernelSpec {
+            id: "flash-attn",
+            title: "FlashAttention Online Tiled Softmax + MatMul",
+            domain: "ml",
+            default_n: 64,
+            note: "Eliminates O(N^2) attention score matrix materialization in DRAM via online max/sum rescaling.",
+        },
+        KernelSpec {
+            id: "tiled-gemm",
+            title: "Cache-Blocked Tiled Dense GEMM",
+            domain: "hpc",
+            default_n: 64,
+            note: "Blocks i-j-k loops into L1-resident tiles, cutting L1/L2 conflict misses and DRAM reloads.",
+        },
+        KernelSpec {
+            id: "fused-mlp",
+            title: "Single-Pass Register-Fused MatVec + Bias + ReLU",
+            domain: "ml",
+            default_n: 96,
+            note: "Fuses 3 unfused DRAM passes (MatVec -> Bias -> ReLU) into one register-resident sweep.",
+        },
+        KernelSpec {
+            id: "tiled-transpose",
+            title: "Cache-Blocked Matrix Transpose",
+            domain: "memory",
+            default_n: 96,
+            note: "Replaces strided column writes that thrash L1 sets with square tile blocks.",
+        },
+        KernelSpec {
+            id: "fused-layernorm",
+            title: "Welford Online Single-Pass Fused LayerNorm",
+            domain: "ml",
+            default_n: 256,
+            note: "Collapses 3-pass mean/variance/normalize DRAM sweeps into Welford online single-pass.",
+        },
+        KernelSpec {
+            id: "stencil-2d",
+            title: "Cache-Blocked 5-Point 2D Jacobi Stencil",
+            domain: "pde",
+            default_n: 64,
+            note: "Tiles 2D grid traversal so north/south/east/west stencil neighbors stay hot in L1.",
+        },
+    ]
+}
+
+pub fn find(id: str) -> Option<KernelSpec> {
+    let list: Vec<KernelSpec> = all()
+    for k in move list {
+        if k.id == id {
+            return .Some(move k)
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn splitmix64(mut state: u64) -> (u64, u64) {
+    let s: u64 = state + 0x9e3779b97f4a7c15
+    let z: u64 = s
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z = z ^ (z >> 31)
+    (s, z)
+}
+
+pub fn make_data(len: u64, seed: u64) -> Vec<f64> {
+    let st: u64 = seed ^ 0x9e3779b97f4a7c15
+    let out: Vec<f64> = Vec.with_capacity(len)
+    for _ in 0..len {
+        let (ns, bits) = splitmix64(mut st)
+        st = ns
+        let u: f64 = (bits & 0x000fffffffffffff).to_f64() / 4503599627370496.0
+        out.push((u * 1.4) - 0.7)
+    }
+    out
+}
+
+// 1. FlashAttention: Naive O(N^2) materialized S/P in DRAM vs Online Tiled FlashAttention (zero N^2 DRAM).
+pub fn run_flash_attn(n: u64, tile: u64, mode: RunMode, seed: u64) -> KernelRun {
+    let tiled: bool = mode.tiled
+    let trace_cache: bool = mode.trace_cache
+    let d: u64 = 16
+    let q: Vec<f64> = make_data(n * d, seed)
+    let k: Vec<f64> = make_data(n * d, seed + 17)
+    let v: Vec<f64> = make_data(n * d, seed + 31)
+    let out: Vec<f64> = Vec.filled(n * d, 0.0)
+    let inv_sqrt_d: f64 = 1.0 / std.f64.sqrt(d.to_f64())
+    let h: tiler.cache.Hierarchy = tiler.cache.Hierarchy.new_default()
+
+    let base_q: u64 = 0x100000
+    let base_k: u64 = 0x200000
+    let base_v: u64 = 0x300000
+    let base_s: u64 = 0x400000
+    let base_o: u64 = 0x600000
+    let flops: u64 = 4 * n * n * d
+
+    if !tiled {
+        // Naive 3-pass: materialize S[n,n] -> DRAM, softmax S -> P[n,n] -> DRAM, O = P*V
+        let scores: Vec<f64> = Vec.filled(n * n, 0.0)
+        for i in 0..n {
+            for j in 0..n {
+                let acc: f64 = 0.0
+                for c in 0..d {
+                    if trace_cache {
+                        h.touch(base_q + ((i * d + c) * 8))
+                        h.touch(base_k + ((j * d + c) * 8))
+                    }
+                    acc += q[i * d + c] * k[j * d + c]
+                }
+                scores[i * n + j] = acc * inv_sqrt_d
+                if trace_cache {
+                    h.touch(base_s + ((i * n + j) * 8))
+                }
+            }
+        }
+        // Softmax row-wise over materialized S matrix
+        for i in 0..n {
+            let row_max: f64 = scores[i * n]
+            for j in 0..n {
+                if trace_cache {
+                    h.touch(base_s + ((i * n + j) * 8))
+                }
+                let val: f64 = scores[i * n + j]
+                if val > row_max {
+                    row_max = val
+                }
+            }
+            let denom: f64 = 0.0
+            for j in 0..n {
+                if trace_cache {
+                    h.touch(base_s + ((i * n + j) * 8))
+                }
+                let e: f64 = std.f64.exp(scores[i * n + j] - row_max)
+                scores[i * n + j] = e
+                denom += e
+            }
+            for j in 0..n {
+                scores[i * n + j] = scores[i * n + j] / denom
+                if trace_cache {
+                    h.touch(base_s + ((i * n + j) * 8))
+                }
+            }
+        }
+        // Output O = P * V
+        for i in 0..n {
+            for j in 0..n {
+                let p_ij: f64 = scores[i * n + j]
+                if trace_cache {
+                    h.touch(base_s + ((i * n + j) * 8))
+                }
+                for c in 0..d {
+                    if trace_cache {
+                        h.touch(base_v + ((j * d + c) * 8))
+                        h.touch(base_o + ((i * d + c) * 8))
+                    }
+                    out[i * d + c] += p_ij * v[j * d + c]
+                }
+            }
+        }
+    } else {
+        // FlashAttention online tiled streaming: zero N x N DRAM allocation/materialization!
+        let br: u64 = if tile == 0 { 8 } else { tile }
+        let row_m: Vec<f64> = Vec.filled(n, -1000000000.0)
+        let row_l: Vec<f64> = Vec.filled(n, 0.0)
+        let j0: u64 = 0
+        while j0 < n {
+            let j_end: u64 = if j0 + br < n { j0 + br } else { n }
+            let i0: u64 = 0
+            while i0 < n {
+                let i_end: u64 = if i0 + br < n { i0 + br } else { n }
+                for i in i0..i_end {
+                    let m_old: f64 = row_m[i]
+                    let l_old: f64 = row_l[i]
+                    let m_new: f64 = m_old
+                    let tile_s: Vec<f64> = Vec.with_capacity(j_end - j0)
+                    for j in j0..j_end {
+                        let acc: f64 = 0.0
+                        for c in 0..d {
+                            if trace_cache {
+                                h.touch(base_q + ((i * d + c) * 8))
+                                h.touch(base_k + ((j * d + c) * 8))
+                            }
+                            acc += q[i * d + c] * k[j * d + c]
+                        }
+                        let s_ij: f64 = acc * inv_sqrt_d
+                        if s_ij > m_new {
+                            m_new = s_ij
+                        }
+                        tile_s.push(s_ij)
+                    }
+                    let alpha: f64 = std.f64.exp(m_old - m_new)
+                    let l_acc: f64 = l_old * alpha
+                    for c in 0..d {
+                        out[i * d + c] = out[i * d + c] * alpha
+                    }
+                    for jj in 0..(j_end - j0) {
+                        let j: u64 = j0 + jj
+                        let p_ij: f64 = std.f64.exp(tile_s[jj] - m_new)
+                        l_acc += p_ij
+                        for c in 0..d {
+                            if trace_cache {
+                                h.touch(base_v + ((j * d + c) * 8))
+                            }
+                            out[i * d + c] += p_ij * v[j * d + c]
+                        }
+                    }
+                    row_m[i] = m_new
+                    row_l[i] = l_acc
+                }
+                i0 += br
+            }
+            j0 += br
+        }
+        for i in 0..n {
+            let inv_l: f64 = 1.0 / row_l[i]
+            for c in 0..d {
+                if trace_cache {
+                    h.touch(base_o + ((i * d + c) * 8))
+                }
+                out[i * d + c] = out[i * d + c] * inv_l
+            }
+        }
+    }
+
+    KernelRun { output: move out, cache: h.stats(), flops: flops }
+}
+
+// 2. Cache-Blocked Tiled GEMM vs Naive i-j-k GEMM
+pub fn run_tiled_gemm(n: u64, tile: u64, mode: RunMode, seed: u64) -> KernelRun {
+    let tiled: bool = mode.tiled
+    let trace_cache: bool = mode.trace_cache
+    let a: Vec<f64> = make_data(n * n, seed)
+    let b: Vec<f64> = make_data(n * n, seed + 23)
+    let c: Vec<f64> = Vec.filled(n * n, 0.0)
+    let h: tiler.cache.Hierarchy = tiler.cache.Hierarchy.new_default()
+    let base_a: u64 = 0x100000
+    let base_b: u64 = 0x400000
+    let base_c: u64 = 0x700000
+    let flops: u64 = 2 * n * n * n
+
+    if !tiled {
+        // Naive i-j-k order (strided B column access thrashes L1/L2!)
+        for i in 0..n {
+            for j in 0..n {
+                let acc: f64 = 0.0
+                for k in 0..n {
+                    if trace_cache {
+                        h.touch(base_a + ((i * n + k) * 8))
+                        h.touch(base_b + ((k * n + j) * 8))
+                    }
+                    acc += a[i * n + k] * b[k * n + j]
+                }
+                if trace_cache {
+                    h.touch(base_c + ((i * n + j) * 8))
+                }
+                c[i * n + j] = acc
+            }
+        }
+    } else {
+        // Cache-blocked i0-k0-j0 with i-k-j microkernel (sequential streaming on B and C!)
+        let bs: u64 = if tile == 0 { 16 } else { tile }
+        let i0: u64 = 0
+        while i0 < n {
+            let i_end: u64 = if i0 + bs < n { i0 + bs } else { n }
+            let k0: u64 = 0
+            while k0 < n {
+                let k_end: u64 = if k0 + bs < n { k0 + bs } else { n }
+                let j0: u64 = 0
+                while j0 < n {
+                    let j_end: u64 = if j0 + bs < n { j0 + bs } else { n }
+                    for i in i0..i_end {
+                        for k in k0..k_end {
+                            let aik: f64 = a[i * n + k]
+                            if trace_cache {
+                                h.touch(base_a + ((i * n + k) * 8))
+                            }
+                            for j in j0..j_end {
+                                if trace_cache {
+                                    h.touch(base_b + ((k * n + j) * 8))
+                                    h.touch(base_c + ((i * n + j) * 8))
+                                }
+                                c[i * n + j] += aik * b[k * n + j]
+                            }
+                        }
+                    }
+                    j0 += bs
+                }
+                k0 += bs
+            }
+            i0 += bs
+        }
+    }
+
+    KernelRun { output: move c, cache: h.stats(), flops: flops }
+}
+
+// 3. Fused MatVec + Bias + ReLU vs 3 Unfused DRAM Passes
+pub fn run_fused_mlp(n: u64, mode: RunMode, seed: u64) -> KernelRun {
+    let tiled: bool = mode.tiled
+    let trace_cache: bool = mode.trace_cache
+    let w: Vec<f64> = make_data(n * n, seed)
+    let x: Vec<f64> = make_data(n, seed + 5)
+    let bias: Vec<f64> = make_data(n, seed + 11)
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let h: tiler.cache.Hierarchy = tiler.cache.Hierarchy.new_default()
+    let base_w: u64 = 0x100000
+    let base_x: u64 = 0x500000
+    let base_b: u64 = 0x600000
+    let base_t1: u64 = 0x700000
+    let base_t2: u64 = 0x800000
+    let base_o: u64 = 0x900000
+    let flops: u64 = (2 * n * n) + (2 * n)
+
+    if !tiled {
+        let tmp1: Vec<f64> = Vec.filled(n, 0.0)
+        let tmp2: Vec<f64> = Vec.filled(n, 0.0)
+        for i in 0..n {
+            let acc: f64 = 0.0
+            for j in 0..n {
+                if trace_cache {
+                    h.touch(base_w + ((i * n + j) * 8))
+                    h.touch(base_x + (j * 8))
+                }
+                acc += w[i * n + j] * x[j]
+            }
+            tmp1[i] = acc
+            if trace_cache { h.touch(base_t1 + (i * 8)) }
+        }
+        for i in 0..n {
+            if trace_cache {
+                h.touch(base_t1 + (i * 8))
+                h.touch(base_b + (i * 8))
+                h.touch(base_t2 + (i * 8))
+            }
+            tmp2[i] = tmp1[i] + bias[i]
+        }
+        for i in 0..n {
+            if trace_cache {
+                h.touch(base_t2 + (i * 8))
+                h.touch(base_o + (i * 8))
+            }
+            out[i] = std.f64.max(0.0, tmp2[i])
+        }
+    } else {
+        // Single-pass register-fused MatVec + Bias + ReLU (zero tmp1/tmp2 DRAM buffers!)
+        for i in 0..n {
+            let acc: f64 = bias[i]
+            if trace_cache { h.touch(base_b + (i * 8)) }
+            for j in 0..n {
+                if trace_cache {
+                    h.touch(base_w + ((i * n + j) * 8))
+                    h.touch(base_x + (j * 8))
+                }
+                acc += w[i * n + j] * x[j]
+            }
+            out[i] = std.f64.max(0.0, acc)
+            if trace_cache { h.touch(base_o + (i * 8)) }
+        }
+    }
+
+    KernelRun { output: move out, cache: h.stats(), flops: flops }
+}
+
+// 4. Cache-Blocked Matrix Transpose vs Strided Naive Transpose
+pub fn run_tiled_transpose(n: u64, tile: u64, mode: RunMode, seed: u64) -> KernelRun {
+    let tiled: bool = mode.tiled
+    let trace_cache: bool = mode.trace_cache
+    let src: Vec<f64> = make_data(n * n, seed)
+    let dst: Vec<f64> = Vec.filled(n * n, 0.0)
+    let h: tiler.cache.Hierarchy = tiler.cache.Hierarchy.new_default()
+    let base_s: u64 = 0x100000
+    let base_d: u64 = 0x500000
+    let flops: u64 = n * n
+
+    if !tiled {
+        for i in 0..n {
+            for j in 0..n {
+                if trace_cache {
+                    h.touch(base_s + ((i * n + j) * 8))
+                    h.touch(base_d + ((j * n + i) * 8))
+                }
+                dst[j * n + i] = src[i * n + j]
+            }
+        }
+    } else {
+        let bs: u64 = if tile == 0 { 16 } else { tile }
+        let i0: u64 = 0
+        while i0 < n {
+            let i_end: u64 = if i0 + bs < n { i0 + bs } else { n }
+            let j0: u64 = 0
+            while j0 < n {
+                let j_end: u64 = if j0 + bs < n { j0 + bs } else { n }
+                for i in i0..i_end {
+                    for j in j0..j_end {
+                        if trace_cache {
+                            h.touch(base_s + ((i * n + j) * 8))
+                            h.touch(base_d + ((j * n + i) * 8))
+                        }
+                        dst[j * n + i] = src[i * n + j]
+                    }
+                }
+                j0 += bs
+            }
+            i0 += bs
+        }
+    }
+
+    KernelRun { output: move dst, cache: h.stats(), flops: flops }
+}
+
+// 5. Welford Online Fused LayerNorm vs Multi-Pass Unfused LayerNorm
+pub fn run_fused_layernorm(n: u64, mode: RunMode, seed: u64) -> KernelRun {
+    let tiled: bool = mode.tiled
+    let trace_cache: bool = mode.trace_cache
+    let x: Vec<f64> = make_data(n, seed)
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let h: tiler.cache.Hierarchy = tiler.cache.Hierarchy.new_default()
+    let base_x: u64 = 0x100000
+    let base_c: u64 = 0x300000
+    let base_o: u64 = 0x500000
+    let eps: f64 = 0.00001
+    let flops: u64 = 6 * n
+
+    if !tiled {
+        // 3 separate passes + centered intermediate buffer in DRAM
+        let sum: f64 = 0.0
+        for i in 0..n {
+            if trace_cache { h.touch(base_x + (i * 8)) }
+            sum += x[i]
+        }
+        let mean: f64 = sum / n.to_f64()
+        let centered: Vec<f64> = Vec.filled(n, 0.0)
+        let var_sum: f64 = 0.0
+        for i in 0..n {
+            if trace_cache {
+                h.touch(base_x + (i * 8))
+                h.touch(base_c + (i * 8))
+            }
+            let d: f64 = x[i] - mean
+            centered[i] = d
+            var_sum += d * d
+        }
+        let inv_std: f64 = 1.0 / std.f64.sqrt((var_sum / n.to_f64()) + eps)
+        for i in 0..n {
+            if trace_cache {
+                h.touch(base_c + (i * 8))
+                h.touch(base_o + (i * 8))
+            }
+            out[i] = centered[i] * inv_std
+        }
+    } else {
+        // Welford single-pass mean & M2 variance (no centered DRAM buffer!)
+        let mean: f64 = 0.0
+        let m2: f64 = 0.0
+        for i in 0..n {
+            if trace_cache { h.touch(base_x + (i * 8)) }
+            let val: f64 = x[i]
+            let delta: f64 = val - mean
+            mean += delta / (i + 1).to_f64()
+            let delta2: f64 = val - mean
+            m2 += delta * delta2
+        }
+        let inv_std: f64 = 1.0 / std.f64.sqrt((m2 / n.to_f64()) + eps)
+        for i in 0..n {
+            if trace_cache {
+                h.touch(base_x + (i * 8))
+                h.touch(base_o + (i * 8))
+            }
+            out[i] = (x[i] - mean) * inv_std
+        }
+    }
+
+    KernelRun { output: move out, cache: h.stats(), flops: flops }
+}
+
+// 6. Cache-Blocked 5-Point 2D Jacobi Stencil
+pub fn run_stencil_2d(n: u64, tile: u64, mode: RunMode, seed: u64) -> KernelRun {
+    let tiled: bool = mode.tiled
+    let trace_cache: bool = mode.trace_cache
+    let grid: Vec<f64> = make_data(n * n, seed)
+    let next: Vec<f64> = Vec.filled(n * n, 0.0)
+    let h: tiler.cache.Hierarchy = tiler.cache.Hierarchy.new_default()
+    let base_g: u64 = 0x100000
+    let base_n: u64 = 0x500000
+    let flops: u64 = 5 * (n - 2) * (n - 2)
+
+    if !tiled {
+        // Column-major naive sweep (strided cache thrash)
+        for j in 1..(n - 1) {
+            for i in 1..(n - 1) {
+                if trace_cache {
+                    h.touch(base_g + (((i - 1) * n + j) * 8))
+                    h.touch(base_g + (((i + 1) * n + j) * 8))
+                    h.touch(base_g + ((i * n + (j - 1)) * 8))
+                    h.touch(base_g + ((i * n + (j + 1)) * 8))
+                    h.touch(base_n + ((i * n + j) * 8))
+                }
+                next[i * n + j] = 0.25 * (
+                    grid[(i - 1) * n + j] +
+                    grid[(i + 1) * n + j] +
+                    grid[i * n + (j - 1)] +
+                    grid[i * n + (j + 1)]
+                )
+            }
+        }
+    } else {
+        let bs: u64 = if tile == 0 { 16 } else { tile }
+        let i0: u64 = 1
+        while i0 < n - 1 {
+            let i_end: u64 = if i0 + bs < n - 1 { i0 + bs } else { n - 1 }
+            let j0: u64 = 1
+            while j0 < n - 1 {
+                let j_end: u64 = if j0 + bs < n - 1 { j0 + bs } else { n - 1 }
+                for i in i0..i_end {
+                    for j in j0..j_end {
+                        if trace_cache {
+                            h.touch(base_g + (((i - 1) * n + j) * 8))
+                            h.touch(base_g + (((i + 1) * n + j) * 8))
+                            h.touch(base_g + ((i * n + (j - 1)) * 8))
+                            h.touch(base_g + ((i * n + (j + 1)) * 8))
+                            h.touch(base_n + ((i * n + j) * 8))
+                        }
+                        next[i * n + j] = 0.25 * (
+                            grid[(i - 1) * n + j] +
+                            grid[(i + 1) * n + j] +
+                            grid[i * n + (j - 1)] +
+                            grid[i * n + (j + 1)]
+                        )
+                    }
+                }
+                j0 += bs
+            }
+            i0 += bs
+        }
+    }
+
+    KernelRun { output: move next, cache: h.stats(), flops: flops }
+}
+
+pub fn dispatch(id: str, n: u64, tile: u64, mode: RunMode, seed: u64) -> KernelRun {
+    if id == "flash-attn" {
+        run_flash_attn(n, tile, mode, seed)
+    } else if id == "tiled-gemm" {
+        run_tiled_gemm(n, tile, mode, seed)
+    } else if id == "fused-mlp" {
+        run_fused_mlp(n, mode, seed)
+    } else if id == "tiled-transpose" {
+        run_tiled_transpose(n, tile, mode, seed)
+    } else if id == "fused-layernorm" {
+        run_fused_layernorm(n, mode, seed)
+    } else {
+        run_stencil_2d(n, tile, mode, seed)
+    }
+}

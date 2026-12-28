@@ -1,0 +1,100 @@
+namespace tiler.autotune
+
+pub struct TuneOutcome {
+    pub id: str
+    pub title: str
+    pub domain: str
+    pub n: u64
+    pub best_tile: u64
+    pub naive_dram_bytes: u64
+    pub tiled_dram_bytes: u64
+    pub naive_l1_hit_pct: f64
+    pub tiled_l1_hit_pct: f64
+    pub dram_reduction: f64
+    pub naive_ai: f64
+    pub tiled_ai: f64
+    pub max_rel_err: f64
+    pub verified: bool
+    pub naive_ns: u64
+    pub tiled_ns: u64
+    pub cpu_speedup: f64
+}
+
+priv fn max_vec_rel_err(a: [f64], b: [f64]) -> f64 {
+    if a.len() != b.len() {
+        return 1.0
+    }
+    let max_e: f64 = 0.0
+    for i in 0..a.len() {
+        if !std.f64.is_finite(a[i]) || !std.f64.is_finite(b[i]) {
+            return 1.0
+        }
+        let diff: f64 = std.f64.abs(a[i] - b[i])
+        let denom: f64 = std.f64.max(1.0, std.f64.max(std.f64.abs(a[i]), std.f64.abs(b[i])))
+        let e: f64 = diff / denom
+        if e > max_e {
+            max_e = e
+        }
+    }
+    max_e
+}
+
+pub fn tune(spec: tiler.kernels.KernelSpec, n: u64, seed: u64) -> TuneOutcome {
+    let naive_mode: tiler.kernels.RunMode = tiler.kernels.RunMode { tiled: false, trace_cache: true }
+    let tiled_mode: tiler.kernels.RunMode = tiler.kernels.RunMode { tiled: true, trace_cache: true }
+    let naive_sim: tiler.kernels.KernelRun = tiler.kernels.dispatch(spec.id, n, 16, naive_mode, seed)
+    let tiles: Vec<u64> = [8, 16, 32]
+    let best_tile: u64 = 16
+    let best_dram: u64 = std.u64.MAX
+    let best_l1_pct: f64 = 0.0
+    let best_err: f64 = 1.0
+
+    for t in tiles {
+        let cand: tiler.kernels.KernelRun = tiler.kernels.dispatch(spec.id, n, t, tiled_mode, seed)
+        if cand.cache.dram_bytes < best_dram || (cand.cache.dram_bytes == best_dram && cand.cache.l1_hit_pct > best_l1_pct) {
+            best_dram = cand.cache.dram_bytes
+            best_l1_pct = cand.cache.l1_hit_pct
+            best_tile = t
+            best_err = max_vec_rel_err(naive_sim.output.view_of(), cand.output.view_of())
+        }
+    }
+
+    // Live wall-clock CPU benchmark (without cache tracing overhead)
+    let naive_bench: tiler.kernels.RunMode = tiler.kernels.RunMode { tiled: false, trace_cache: false }
+    let tiled_bench: tiler.kernels.RunMode = tiler.kernels.RunMode { tiled: true, trace_cache: false }
+    let t0: u64 = std.perf.now_ns()
+    let r_naive: tiler.kernels.KernelRun = tiler.kernels.dispatch(spec.id, n, best_tile, naive_bench, seed)
+    let t1: u64 = std.perf.now_ns()
+    let r_tiled: tiler.kernels.KernelRun = tiler.kernels.dispatch(spec.id, n, best_tile, tiled_bench, seed)
+    let t2: u64 = std.perf.now_ns()
+    let _keep: f64 = r_naive.output[0] + r_tiled.output[0]
+    let _ = _keep
+
+    let n_ns: u64 = if t1 > t0 { t1 - t0 } else { 1 }
+    let f_ns: u64 = if t2 > t1 { t2 - t1 } else { 1 }
+    let ndram: u64 = if naive_sim.cache.dram_bytes == 0 { 64 } else { naive_sim.cache.dram_bytes }
+    let tdram: u64 = if best_dram == 0 { 64 } else { best_dram }
+    let dram_red: f64 = ndram.to_f64() / tdram.to_f64()
+    let n_ai: f64 = naive_sim.flops.to_f64() / ndram.to_f64()
+    let t_ai: f64 = naive_sim.flops.to_f64() / tdram.to_f64()
+
+    TuneOutcome {
+        id: spec.id.clone(),
+        title: spec.title.clone(),
+        domain: spec.domain.clone(),
+        n: n,
+        best_tile: best_tile,
+        naive_dram_bytes: ndram,
+        tiled_dram_bytes: tdram,
+        naive_l1_hit_pct: naive_sim.cache.l1_hit_pct,
+        tiled_l1_hit_pct: best_l1_pct,
+        dram_reduction: dram_red,
+        naive_ai: n_ai,
+        tiled_ai: t_ai,
+        max_rel_err: best_err,
+        verified: best_err < 0.000001,
+        naive_ns: n_ns,
+        tiled_ns: f_ns,
+        cpu_speedup: n_ns.to_f64() / f_ns.to_f64(),
+    }
+}

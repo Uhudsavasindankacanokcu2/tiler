@@ -1,0 +1,117 @@
+namespace tiler.cache
+
+// Exact set-associative LRU hardware cache simulator (64-byte cache lines).
+// Models L1d (32 KiB, 8-way = 64 sets) and L2 (256 KiB, 8-way = 512 sets) + DRAM traffic.
+pub struct SetAssocCache {
+    pub sets: u64
+    pub ways: u64
+    pub tags: Vec<u64>
+    pub valid: Vec<bool>
+    pub lru: Vec<u64>
+    pub clock: u64
+    pub hits: u64
+    pub misses: u64
+}
+
+@derive(Copy)
+pub struct CacheStats {
+    pub accesses: u64
+    pub l1_hits: u64
+    pub l1_misses: u64
+    pub l2_hits: u64
+    pub l2_misses: u64
+    pub dram_bytes: u64
+    pub l1_hit_pct: f64
+}
+
+pub struct Hierarchy {
+    pub l1: SetAssocCache
+    pub l2: SetAssocCache
+}
+
+pub fn SetAssocCache.new(sets: u64, ways: u64) -> SetAssocCache {
+    let total: u64 = sets * ways
+    SetAssocCache {
+        sets: sets,
+        ways: ways,
+        tags: Vec.filled(total, 0u64),
+        valid: Vec.filled(total, false),
+        lru: Vec.filled(total, 0u64),
+        clock: 0,
+        hits: 0,
+        misses: 0,
+    }
+}
+
+// Zero-allocation cache lookup & LRU replacement (line_addr = byte_addr >> 6).
+pub fn SetAssocCache.access(mut c: SetAssocCache, byte_addr: u64) -> bool {
+    c.clock += 1
+    let line_addr: u64 = byte_addr >> 6
+    let set_idx: u64 = line_addr % c.sets
+    let tag: u64 = line_addr / c.sets
+    let base: u64 = set_idx * c.ways
+
+    let victim: u64 = 0
+    let min_lru: u64 = std.u64.MAX
+    let has_empty: bool = false
+    let empty_slot: u64 = 0
+
+    for w in 0..c.ways {
+        let slot: u64 = base + w
+        if c.valid[slot] {
+            if c.tags[slot] == tag {
+                c.lru[slot] = c.clock
+                c.hits += 1
+                return true
+            }
+            if c.lru[slot] < min_lru {
+                min_lru = c.lru[slot]
+                victim = w
+            }
+        } else if !has_empty {
+            has_empty = true
+            empty_slot = w
+        }
+    }
+
+    let target_w: u64 = if has_empty { empty_slot } else { victim }
+    let target_slot: u64 = base + target_w
+    c.valid[target_slot] = true
+    c.tags[target_slot] = tag
+    c.lru[target_slot] = c.clock
+    c.misses += 1
+    false
+}
+
+pub fn Hierarchy.new_default() -> Hierarchy {
+    Hierarchy {
+        // L1d slice: 8 KiB = 16 sets x 8 ways x 64B line
+        l1: SetAssocCache.new(16, 8),
+        // L2 slice: 32 KiB = 64 sets x 8 ways x 64B line
+        l2: SetAssocCache.new(64, 8),
+    }
+}
+
+pub fn Hierarchy.touch(mut h: Hierarchy, byte_addr: u64) {
+    if !h.l1.access(byte_addr) {
+        let _ = h.l2.access(byte_addr)
+    }
+}
+
+pub fn Hierarchy.stats(h: Hierarchy) -> CacheStats {
+    let total: u64 = h.l1.hits + h.l1.misses
+    let hit_pct: f64 = if total > 0 {
+        (h.l1.hits.to_f64() * 100.0) / total.to_f64()
+    } else {
+        0.0
+    }
+    CacheStats {
+        accesses: total,
+        l1_hits: h.l1.hits,
+        l1_misses: h.l1.misses,
+        l2_hits: h.l2.hits,
+        l2_misses: h.l2.misses,
+        dram_bytes: h.l2.misses * 64,
+        l1_hit_pct: hit_pct,
+    }
+}
